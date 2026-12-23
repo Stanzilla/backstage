@@ -65,6 +65,8 @@ export class PluginTaskSchedulerJanitor {
           'id',
           tasks.map(t => t.id),
         )
+        // The task may have been released and claimed again since the select
+        .where('current_run_expires_at', '<', this.knex.fn.now())
         .update({
           current_run_ticket: dbNull,
           current_run_started_at: dbNull,

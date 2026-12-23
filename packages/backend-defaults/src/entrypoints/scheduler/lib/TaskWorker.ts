@@ -499,6 +499,8 @@ export class TaskWorker {
     const rows = await this.knex<DbTasksRow>(DB_TASKS_TABLE)
       .where('id', '=', this.taskId)
       .whereNull('current_run_ticket')
+      // Another host may have completed this run since it was seen as ready
+      .where('next_run_start_at', '<=', this.knex.fn.now())
       .update({
         current_run_ticket: ticket,
         current_run_started_at: startedAt,

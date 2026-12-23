@@ -97,6 +97,7 @@ describe.each(databases.eachSupportedId())('TaskWorker, %s', databaseId => {
       }),
     );
 
+    await TaskWorker.trigger(knex, 'task1'); // skips the initial delay
     await expect(worker.tryClaimTask('ticket', settings)).resolves.toBe(true);
 
     row = (await knex<DbTasksRow>(DB_TASKS_TABLE))[0];
@@ -382,6 +383,28 @@ describe.each(databases.eachSupportedId())('TaskWorker, %s', databaseId => {
     );
   });
 
+  it('does not run again when another host has already completed the run', async () => {
+    const fn = jest.fn(async () => {});
+    const settings: TaskSettingsV2 = {
+      version: 2,
+      cadence: 'PT1H',
+      timeoutAfterDuration: 'PT1M',
+    };
+
+    // Both hosts see the task as ready before either of them claims it
+    const worker1 = new TaskWorker('task1', fn, knex, logger, poller);
+    const worker2 = new TaskWorker('task1', fn, knex, logger, poller);
+    await worker1.persistTask(settings);
+
+    await expect(worker1.tryClaimTask('ticket1', settings)).resolves.toBe(true);
+    await expect(worker1.tryReleaseTask('ticket1', settings)).resolves.toBe(
+      true,
+    );
+    await expect(worker2.tryClaimTask('ticket2', settings)).resolves.toBe(
+      false,
+    );
+  });
+
   it('gracefully handles a disappeared task row', async () => {
     const fn = jest.fn(async () => {});
     const settings: TaskSettingsV2 = {
@@ -562,7 +585,9 @@ describe.each(databases.eachSupportedId())('TaskWorker, %s', databaseId => {
     const worker = new TaskWorker('task99', fn, knex, logger, poller);
     await worker.persistTask(initialSettings);
     // replicate task running, sets next_run_start_at based on cadence
-    await worker.tryClaimTask('ticket', initialSettings);
+    await knex<DbTasksRow>(DB_TASKS_TABLE).update({
+      current_run_ticket: 'ticket',
+    });
     await worker.tryReleaseTask('ticket', initialSettings);
 
     // grab initial row for comparisons later
@@ -612,7 +637,9 @@ describe.each(databases.eachSupportedId())('TaskWorker, %s', databaseId => {
 
     const worker = new TaskWorker('task99', fn, knex, logger, poller);
     await worker.persistTask(initialSettings);
-    await worker.tryClaimTask('ticket', initialSettings);
+    await knex<DbTasksRow>(DB_TASKS_TABLE).update({
+      current_run_ticket: 'ticket',
+    });
     await worker.tryReleaseTask('ticket', initialSettings);
 
     const row = (await knex<DbTasksRow>(DB_TASKS_TABLE))[0];

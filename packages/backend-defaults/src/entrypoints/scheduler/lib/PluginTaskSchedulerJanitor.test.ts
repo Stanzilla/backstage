@@ -16,7 +16,7 @@
 
 import { TestDatabases, mockServices } from '@backstage/backend-test-utils';
 import { Knex } from 'knex';
-import { Duration } from 'luxon';
+import { DateTime, Duration } from 'luxon';
 import waitForExpect from 'wait-for-expect';
 import { migrateBackendTasks } from '../database/migrateBackendTasks';
 import { DB_TASKS_TABLE, DbTasksRow } from '../database/tables';
@@ -93,6 +93,64 @@ describe.each(databases.eachSupportedId())(
           }),
         );
       });
+    });
+
+    it('does not clear a run that was claimed after the expired one was found', async () => {
+      const knex = await databases.init(databaseId);
+      await migrateBackendTasks(knex);
+
+      // As strings, since SQLite can't compare its timestamps with a Date
+      const sqlTime = (time: DateTime) => time.toSQL({ includeOffset: false })!;
+      const dateYesterday = sqlTime(DateTime.utc().minus({ days: 1 }));
+      const dateTomorrow = sqlTime(DateTime.utc().plus({ days: 1 }));
+      await insertTask(knex, {
+        id: 'task1',
+        settings_json: '',
+        next_run_start_at: dateYesterday,
+        current_run_ticket: 'expired',
+        current_run_started_at: dateYesterday,
+        current_run_expires_at: dateYesterday,
+      });
+
+      // Replace the expired run just before the janitor sends its update
+      let replaced = false;
+      const racingKnex = new Proxy(knex, {
+        apply(target, thisArg, args) {
+          const builder = Reflect.apply(target, thisArg, args);
+          const update = builder.update.bind(builder);
+          builder.update = (...updateArgs: unknown[]) => {
+            const query = update(...updateArgs);
+            const then = query.then.bind(query);
+            query.then = (onResolve: any, onReject: any) =>
+              knex<DbTasksRow>(DB_TASKS_TABLE)
+                .update({
+                  current_run_ticket: 'live',
+                  current_run_expires_at: dateTomorrow,
+                })
+                .then(() => {
+                  replaced = true;
+                  return then(onResolve, onReject);
+                }, onReject);
+            return query;
+          };
+          return builder;
+        },
+      });
+
+      const abortController = new AbortController();
+      const janitor = new PluginTaskSchedulerJanitor({
+        waitBetweenRuns: Duration.fromObject({ minutes: 1 }),
+        knex: racingKnex,
+        logger,
+      });
+      const done = janitor.start(abortController.signal);
+      await waitForExpect(() => expect(replaced).toBe(true));
+      abortController.abort();
+      await done;
+
+      await expect(getTask(knex)).resolves.toEqual(
+        expect.objectContaining({ current_run_ticket: 'live' }),
+      );
     });
   },
 );
