@@ -419,6 +419,12 @@ export class DatabaseEventBusStore implements EventBusStore {
             // The rest of this query is to check whether there are any
             // subscribers that have not been notified yet
             .from(TABLE_SUBSCRIPTIONS)
+            // Subscribers only read events after the last ID they have seen, so
+            // IDs must be committed in order. The lock is taken before the ID
+            // is allocated, and held until the insert is committed.
+            .joinRaw(
+              `CROSS JOIN (SELECT pg_advisory_xact_lock('${TABLE_EVENTS}'::regclass::oid::bigint)) AS publish_lock`,
+            )
             .whereNotIn('id', notifiedSubscribers) // Skip notified subscribers
             .andWhere(this.#db.raw('? = ANY(topics)', [topic])) // Match topic
             .having(this.#db.raw('count(*)'), '>', 0), // Check if there are any results

@@ -571,6 +571,40 @@ describe.each(databases.eachSupportedId())(
       });
     });
 
+    it('should deliver events that are committed out of order', async () => {
+      const db = await databases.init(databaseId);
+      const store = await DatabaseEventBusStore.forTest({ logger, db });
+      const credentials = mockCredentials.service();
+      await store.upsertSubscription('tester', ['test'], credentials);
+      const publishTo = (target: typeof store, id: number) =>
+        target.publish({
+          event: { topic: 'test', eventPayload: { id } },
+          credentials,
+        });
+
+      const trx = await db.transaction();
+      const slowStore = await DatabaseEventBusStore.forTest({
+        logger,
+        db: trx,
+      });
+      await publishTo(slowStore, 1);
+      const secondPublish = publishTo(store, 2);
+      await Promise.race([
+        secondPublish,
+        new Promise(resolve => setTimeout(resolve, 500)),
+      ]);
+      const { events: before } = await store.readSubscription('tester');
+
+      await trx.commit();
+      await secondPublish;
+      const { events: after } = await store.readSubscription('tester');
+
+      expect([...before, ...after].map(event => event.eventPayload)).toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
+    });
+
     it('should perform well when looking up events by topic', async () => {
       const db = await databases.init(databaseId);
       const store = await DatabaseEventBusStore.forTest({
