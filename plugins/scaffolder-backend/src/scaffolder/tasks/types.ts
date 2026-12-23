@@ -77,6 +77,8 @@ export type TaskStoreListEventsOptions = {
  */
 export type TaskStoreShutDownTaskOptions = {
   taskId: string;
+  /** Only shut down the task if its last heartbeat is at least this old */
+  timeoutS?: number;
 };
 
 /**
@@ -103,6 +105,14 @@ export type TaskStoreCreateTaskResult = {
 };
 
 /**
+ * A task as returned from {@link TaskStore.claimTask}
+ */
+export type ClaimedTask = SerializedTask & {
+  /** Identifies this claim, so that a superseded worker can be told apart */
+  claimId?: string;
+};
+
+/**
  * TaskStore
  *
  */
@@ -121,15 +131,21 @@ export interface TaskStore {
 
   getTask(taskId: string): Promise<SerializedTask>;
 
-  claimTask(): Promise<SerializedTask | undefined>;
+  claimTask(): Promise<ClaimedTask | undefined>;
 
   completeTask(options: {
     taskId: string;
     status: TaskStatus;
     eventBody: JsonObject;
+    /** Only complete the task if this is still its latest claim */
+    claimId?: string;
+    /** Only complete the task if its last heartbeat is at least this old */
+    staleTimeoutS?: number;
+    /** Log events to store together with the completion */
+    logEvents?: JsonObject[];
   }): Promise<void>;
 
-  heartbeatTask(taskId: string): Promise<void>;
+  heartbeatTask(taskId: string, options?: { claimId?: string }): Promise<void>;
 
   listStaleTasks(options: { timeoutS: number }): Promise<{
     tasks: { taskId: string }[];
@@ -157,7 +173,11 @@ export interface TaskStore {
     | undefined
   >;
 
-  saveTaskState(options: { taskId: string; state?: JsonObject }): Promise<void>;
+  saveTaskState(options: {
+    taskId: string;
+    state?: JsonObject;
+    claimId?: string;
+  }): Promise<void>;
 
   listEvents(
     options: TaskStoreListEventsOptions,

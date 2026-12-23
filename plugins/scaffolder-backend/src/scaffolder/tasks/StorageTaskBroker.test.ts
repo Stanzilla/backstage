@@ -24,6 +24,7 @@ import {
 import { DatabaseTaskStore } from './DatabaseTaskStore';
 import { StorageTaskBroker, TaskManager } from './StorageTaskBroker';
 import { mockServices } from '@backstage/backend-test-utils';
+import { ConflictError } from '@backstage/errors';
 import { loggerToWinstonLogger } from '../../util/loggerToWinstonLogger';
 import { TaskState } from './types';
 
@@ -103,6 +104,60 @@ describe('StorageTaskBroker', () => {
 
     await broker.dispatch(emptyTaskSpec);
     await expect(promise).resolves.toEqual(expect.any(TaskManager as any));
+  });
+
+  it('should claim a task that is dispatched while an earlier claim attempt finds nothing', async () => {
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(isolatedStorage, logger);
+    const claimTask = isolatedStorage.claimTask.bind(isolatedStorage);
+    let taskId: string | undefined;
+    jest.spyOn(isolatedStorage, 'claimTask').mockImplementation(async () => {
+      const result = await claimTask();
+      if (!taskId) {
+        ({ taskId } = await broker.dispatch(emptyTaskSpec));
+      }
+      return result;
+    });
+
+    const task = await broker.claim();
+    expect(task.taskId).toBe(taskId);
+    await task.complete('completed');
+  });
+
+  it('should not let a superseded worker update a task that was claimed again', async () => {
+    const isolatedStorage = await createStore();
+    const broker = new StorageTaskBroker(isolatedStorage, logger);
+    const { taskId } = await broker.dispatch(emptyTaskSpec);
+
+    const superseded = await broker.claim();
+    await isolatedStorage.recoverTasks({ timeout: { seconds: 0 } });
+    const current = await broker.claim();
+    expect(current.taskId).toBe(superseded.taskId);
+
+    await current.updateCheckpoint?.({
+      key: 'current',
+      status: 'success',
+      value: 1,
+    });
+    await superseded.updateCheckpoint?.({
+      key: 'superseded',
+      status: 'success',
+      value: 1,
+    });
+    await expect(superseded.complete('completed')).rejects.toThrow(
+      ConflictError,
+    );
+    await expect(isolatedStorage.getTask(taskId)).resolves.toMatchObject({
+      status: 'processing',
+      state: {
+        checkpoints: { current: { status: 'success', value: 1 } },
+      },
+    });
+
+    await current.complete('completed');
+    await expect(isolatedStorage.getTask(taskId)).resolves.toMatchObject({
+      status: 'completed',
+    });
   });
 
   it('should stop waiting for work when a claim is aborted', async () => {

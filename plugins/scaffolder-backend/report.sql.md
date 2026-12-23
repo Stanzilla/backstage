@@ -25,6 +25,7 @@
 
 | Column              | Type                       | Nullable | Max Length | Default             |
 | ------------------- | -------------------------- | -------- | ---------- | ------------------- |
+| `claim_id`          | `character varying`        | true     | 255        | -                   |
 | `created_at`        | `timestamp with time zone` | false    | -          | `CURRENT_TIMESTAMP` |
 | `created_by`        | `text`                     | true     | -          | -                   |
 | `id`                | `uuid`                     | false    | -          | -                   |

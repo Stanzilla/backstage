@@ -172,6 +172,7 @@ export class TaskManager implements TaskContext {
     await this.storage.saveTaskState?.({
       taskId: this.task.taskId,
       state: this.task.state,
+      claimId: this.task.claimId,
     });
   }
 
@@ -186,6 +187,7 @@ export class TaskManager implements TaskContext {
     await this.storage.saveTaskState({
       taskId: this.task.taskId,
       state: this.task.state,
+      claimId: this.task.claimId,
     });
   }
 
@@ -208,6 +210,7 @@ export class TaskManager implements TaskContext {
         message: `Run completed with status: ${result}`,
         ...metadata,
       },
+      claimId: this.task.claimId,
     });
     this.isDone = true;
     if (this.heartbeatTimeoutId) {
@@ -231,7 +234,9 @@ export class TaskManager implements TaskContext {
   private startTimeout() {
     this.heartbeatTimeoutId = setTimeout(async () => {
       try {
-        await this.storage.heartbeatTask(this.task.taskId);
+        await this.storage.heartbeatTask(this.task.taskId, {
+          claimId: this.task.claimId,
+        });
         this.startTimeout();
       } catch (error) {
         this.isDone = true;
@@ -289,6 +294,10 @@ export interface CurrentClaimedTask {
    * The workspace of the task.
    */
   workspace?: Promise<Buffer>;
+  /**
+   * Identifies this claim of the task in the task store.
+   */
+  claimId?: string;
 }
 
 export class StorageTaskBroker implements TaskBroker {
@@ -341,6 +350,7 @@ export class StorageTaskBroker implements TaskBroker {
   }
 
   private readonly dispatchWaiters = new Set<() => void>();
+  private dispatchCount = 0;
 
   private async registerCancellable(
     taskId: string,
@@ -404,6 +414,7 @@ export class StorageTaskBroker implements TaskBroker {
   async claim(options?: { signal?: AbortSignal }): Promise<TaskContext> {
     for (;;) {
       options?.signal?.throwIfAborted();
+      const dispatchCount = this.dispatchCount;
       const pendingTask = await this.storage.claimTask();
       if (pendingTask) {
         const abortController = new AbortController();
@@ -415,6 +426,7 @@ export class StorageTaskBroker implements TaskBroker {
             secrets: pendingTask.secrets,
             createdBy: pendingTask.createdBy,
             state: pendingTask.state,
+            claimId: pendingTask.claimId,
           },
           this.storage,
           abortController.signal,
@@ -424,7 +436,10 @@ export class StorageTaskBroker implements TaskBroker {
         );
       }
 
-      await this.waitForDispatch(options?.signal);
+      // A task dispatched during the claim attempt may have been missed by it
+      if (dispatchCount === this.dispatchCount) {
+        await this.waitForDispatch(options?.signal);
+      }
     }
   }
 
@@ -512,6 +527,7 @@ export class StorageTaskBroker implements TaskBroker {
               message:
                 'The task was cancelled because the task worker lost connection to the task broker',
             },
+            staleTimeoutS: options.timeoutS,
           });
           await auditorEvent?.success();
         } catch (error) {
@@ -548,6 +564,7 @@ export class StorageTaskBroker implements TaskBroker {
   }
 
   private signalDispatch() {
+    this.dispatchCount += 1;
     const waiters = [...this.dispatchWaiters];
     this.dispatchWaiters.clear();
     for (const waiter of waiters) {

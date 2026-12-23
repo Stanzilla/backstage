@@ -23,6 +23,7 @@ import { ConflictError, NotFoundError } from '@backstage/errors';
 import { Knex } from 'knex';
 import { randomUUID as uuid } from 'node:crypto';
 import {
+  ClaimedTask,
   TaskStore,
   TaskStoreCreateTaskOptions,
   TaskStoreCreateTaskResult,
@@ -66,6 +67,7 @@ export type RawDbTaskRow = {
   created_by: string | null;
   secrets?: string | null;
   workspace?: Buffer;
+  claim_id?: string | null;
 };
 
 export type RawDbTaskEventRow = {
@@ -422,7 +424,7 @@ export class DatabaseTaskStore implements TaskStore {
     return { taskId };
   }
 
-  async claimTask(): Promise<SerializedTask | undefined> {
+  async claimTask(): Promise<ClaimedTask | undefined> {
     return this.db.transaction(async tx => {
       const [task] = await tx<RawDbTaskRow>('tasks')
         .where({
@@ -445,11 +447,13 @@ export class DatabaseTaskStore implements TaskStore {
       }
 
       const spec = this.parseSpec(task);
+      const claimId = uuid();
 
       const updateCount = await tx<RawDbTaskRow>('tasks')
         .where({ id: task.id, status: 'open' })
         .update({
           status: 'processing',
+          claim_id: claimId,
           last_heartbeat_at: this.db.fn.now(),
           // Retain secrets only when recovery is enabled (globally or via the
           // legacy per-template strategy) so recovered tasks can resume.
@@ -481,13 +485,20 @@ export class DatabaseTaskStore implements TaskStore {
       });
 
       const secrets = this.parseTaskSecrets(task);
-      return { ...ret, secrets };
+      return { ...ret, secrets, claimId };
     });
   }
 
-  async heartbeatTask(taskId: string): Promise<void> {
+  async heartbeatTask(
+    taskId: string,
+    options?: { claimId?: string },
+  ): Promise<void> {
     const updateCount = await this.db<RawDbTaskRow>('tasks')
-      .where({ id: taskId, status: 'processing' })
+      .where({
+        id: taskId,
+        status: 'processing',
+        ...(options?.claimId && { claim_id: options.claimId }),
+      })
       .update({
         last_heartbeat_at: this.db.fn.now(),
       });
@@ -516,8 +527,12 @@ export class DatabaseTaskStore implements TaskStore {
     taskId: string;
     status: TaskStatus;
     eventBody: JsonObject;
+    claimId?: string;
+    staleTimeoutS?: number;
+    logEvents?: JsonObject[];
   }): Promise<void> {
-    const { taskId, status, eventBody } = options;
+    const { taskId, status, eventBody, claimId, staleTimeoutS, logEvents } =
+      options;
 
     let oldStatus: TaskStatus;
     if (['failed', 'completed', 'cancelled'].includes(status)) {
@@ -546,9 +561,19 @@ export class DatabaseTaskStore implements TaskStore {
       const updateTask = async (criteria: {
         id: string;
         status?: TaskStatus;
+        claim_id?: string;
       }) => {
         const updateCount = await tx<RawDbTaskRow>('tasks')
           .where(criteria)
+          .modify(query => {
+            if (staleTimeoutS !== undefined) {
+              query.where(
+                'last_heartbeat_at',
+                '<=',
+                intervalFromNowTill(staleTimeoutS, this.db),
+              );
+            }
+          })
           .update({
             status,
             secrets: null,
@@ -571,6 +596,14 @@ export class DatabaseTaskStore implements TaskStore {
             state: this.getState(task),
           },
         });
+
+        for (const body of logEvents ?? []) {
+          await tx<RawDbTaskEventRow>('task_events').insert({
+            task_id: taskId,
+            event_type: 'log',
+            body: JSON.stringify(body),
+          });
+        }
 
         await tx<RawDbTaskEventRow>('task_events')
           .insert({
@@ -605,6 +638,7 @@ export class DatabaseTaskStore implements TaskStore {
       await updateTask({
         id: taskId,
         status: oldStatus,
+        ...(claimId && { claim_id: claimId }),
       });
     });
   }
@@ -638,11 +672,15 @@ export class DatabaseTaskStore implements TaskStore {
   async saveTaskState(options: {
     taskId: string;
     state?: JsonObject;
+    claimId?: string;
   }): Promise<void> {
     if (options.state) {
       const serializedState = JSON.stringify({ state: options.state });
       await this.db<RawDbTaskRow>('tasks')
-        .where({ id: options.taskId })
+        .where({
+          id: options.taskId,
+          ...(options.claimId && { claim_id: options.claimId }),
+        })
         .update({
           state: serializedState,
         });
@@ -687,7 +725,7 @@ export class DatabaseTaskStore implements TaskStore {
   }
 
   async shutdownTask(options: TaskStoreShutDownTaskOptions): Promise<void> {
-    const { taskId } = options;
+    const { taskId, timeoutS } = options;
     const message = `This task was marked as stale as it exceeded its timeout`;
 
     const statusStepEvents = (await this.listEvents({ taskId })).events.filter(
@@ -705,23 +743,18 @@ export class DatabaseTaskStore implements TaskStore {
       .map(event => event.body.stepId)
       .filter(step => !completedSteps.includes(step));
 
-    for (const step of hungProcessingSteps) {
-      await this.emitLogEvent({
-        taskId,
-        body: {
-          message,
-          stepId: step,
-          status: 'failed',
-        },
-      });
-    }
-
     await this.completeTask({
       taskId,
       status: 'failed',
       eventBody: {
         message,
       },
+      staleTimeoutS: timeoutS,
+      logEvents: hungProcessingSteps.map(stepId => ({
+        message,
+        stepId,
+        status: 'failed',
+      })),
     });
   }
 

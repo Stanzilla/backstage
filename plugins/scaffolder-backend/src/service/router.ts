@@ -344,17 +344,23 @@ export async function createRouter(
         ),
         timeout: { minutes: 15 },
         fn: async () => {
+          const timeoutS = Duration.fromObject(
+            readDuration(config, 'scaffolder.taskTimeout', {
+              hours: 24,
+            }),
+          ).as('seconds');
           const { tasks } = await databaseTaskStore.listStaleTasks({
-            timeoutS: Duration.fromObject(
-              readDuration(config, 'scaffolder.taskTimeout', {
-                hours: 24,
-              }),
-            ).as('seconds'),
+            timeoutS,
           });
 
-          for (const task of tasks) {
-            await databaseTaskStore.shutdownTask(task);
-            logger.info(`Successfully closed stale task ${task.taskId}`);
+          for (const { taskId } of tasks) {
+            try {
+              await databaseTaskStore.shutdownTask({ taskId, timeoutS });
+              logger.info(`Successfully closed stale task ${taskId}`);
+            } catch (error) {
+              // The task may have completed or resumed since it was listed
+              logger.warn(`Failed to close stale task ${taskId}`, error);
+            }
           }
         },
       });

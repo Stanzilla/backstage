@@ -619,6 +619,43 @@ describe('DatabaseTaskStore', () => {
     });
   });
 
+  it('should only shutdown a task that is still stale', async () => {
+    const { store } = await createStore();
+    const { taskId } = await store.createTask({
+      spec: {} as TaskSpec,
+      createdBy: 'me',
+    });
+    await store.claimTask();
+    await store.emitLogEvent({
+      taskId,
+      body: { message: 'started', stepId: 'step1', status: 'processing' },
+    });
+
+    // The task sent a heartbeat after it was listed as stale
+    await expect(store.shutdownTask({ taskId, timeoutS: 60 })).rejects.toThrow(
+      ConflictError,
+    );
+    await expect(store.getTask(taskId)).resolves.toMatchObject({
+      status: 'processing',
+    });
+    expect((await store.listEvents({ taskId })).events).toHaveLength(1);
+
+    await store.shutdownTask({ taskId, timeoutS: 0 });
+    await expect(store.getTask(taskId)).resolves.toMatchObject({
+      status: 'failed',
+    });
+    expect(
+      (await store.listEvents({ taskId })).events.map(({ type, body }) => [
+        type,
+        body.status,
+      ]),
+    ).toEqual([
+      ['log', 'processing'],
+      ['log', 'failed'],
+      ['completion', undefined],
+    ]);
+  });
+
   it('should be not possible to shutdown not running task', async () => {
     const { store } = await createStore();
     const { taskId } = await store.createTask({
